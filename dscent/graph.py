@@ -167,7 +167,7 @@ class ExplorationGraph(TransactionGraph):
         for timestamp in early_dependencies.timestamps:
             # T[w, v] = {t | (w, v, t) ∈ E}
             # T ← {t ∈ T[w, v] | t_v ≤ t}
-            for dependency in early_dependencies[timestamp]:
+            for dependency in list(early_dependencies[timestamp]):
                 all_timestamps = self[dependency][origin].timestamps()
                 late_timestamps = get_sequence_after(all_timestamps, limit=closing_time, include_limit=True)
                 # if T ≠ ∅ then
