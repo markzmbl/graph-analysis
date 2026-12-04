@@ -1,5 +1,7 @@
 import heapq
+import itertools
 import json
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable
 
@@ -8,6 +10,7 @@ import numpy as np
 import pandas as pd
 from matplotlib import pyplot as plt
 from networkx.classes import MultiDiGraph
+from scipy.stats import kendalltau
 from tqdm import tqdm
 from pandas.errors import ParserError
 
@@ -40,8 +43,9 @@ class AnalysisDataFrame(pd.DataFrame):
         self["vertices"] = self["graph"].apply(lambda g: list(g.nodes()))
         self["number_of_nodes"] = self["graph"].apply(lambda g: g.number_of_nodes())
         self["number_of_edges"] = self["graph"].apply(lambda g: g.number_of_edges())
+        self["tokens"] = self["graph"].apply(get_token_ids)
 
-        self["dwell"] = self["graph"].apply(get_average_minimum_dwell_time)
+        # self["dwell"] = self["graph"].apply(get_maximum_minimum_dwell_time)
 
         for index, cycle in self["graph"].items():
             first, *_, last = sorted(cycle.edges(data=True), key=lambda x: x[2]["timestamp"])
@@ -52,18 +56,20 @@ class AnalysisDataFrame(pd.DataFrame):
 
         self[["begin", "end"]] = self[["begin", "end"]].apply(pd.to_datetime)
         self["duration"] = self["end"] - self["begin"]
-
-        self["price_delta"] = self["graph"].apply(get_average_price_delta)
-        self["rate"] = (
-                self["number_of_edges"]
-                / self["number_of_nodes"]
-                / self["duration"].apply(lambda g: g.total_seconds())
-        )
-
         self["duration_minutes"] = self["duration"].dt.total_seconds() / 60
         self["duration_hours"] = self["duration"].dt.total_seconds() / 3600
-        self["dwell_minutes"] = self["dwell"] / 60
-        self["dwell_hours"] = self["dwell"] / 3600
+
+        self["graph"].apply(compute_burstiness)
+
+        self["price_delta"] = self["graph"].apply(get_average_price_delta)
+        self["price_delta_minute"] = self["price_delta"] / self["duration_minutes"]
+        self["tau"] = self["graph"].apply(get_average_kendall_tau)
+        self["freq"] = self["graph"].apply(get_transaction_frequency)
+        self["rscr"] = self["graph"].apply(get_average_repeated_subpath_compression_ratio)
+        self["err"] = self["graph"].apply(get_edge_repetition_rate)
+        self["hold"] = self["graph"].apply(get_maximum_holding_duration)
+        self["hold_minutes"] = self["hold"] / 60
+        self["hold_hours"] = self["hold"] / 3600
 
     @property
     def omega(self) -> np.timedelta64:
@@ -116,149 +122,159 @@ class AnalysisDataFrame(pd.DataFrame):
         ])
 
 
-class DwellTimeMap:
-    def __init__(self):
-        self._data: defaultdict[str, defaultdict[str, list[timedelta]]] = defaultdict(lambda: defaultdict(list))
+def compute_burstiness(graph: TransactionGraph) -> None:
+    for v in graph.nodes:
+        market_timestamps = sorted(
+            [(data["market"], k.timestamp) for *_, k, data in graph.in_edges(v, keys=True, data=True)], key=lambda x: x[1]
+        )
+        market_timeseries = defaultdict(list)
+        for market, timestamp in market_timestamps:
+            market_timeseries[market].append(timestamp)
+            market_timeseries["all"].append(timestamp)
 
-    def add(self, intermediate: str, sender: str, dwell_time: timedelta):
-        self._data[intermediate][sender].append(dwell_time)
-
-    def get(self, intermediate: str, sender: str) -> list[timedelta]:
-        return self._data.get(intermediate, {}).get(sender, [])
-
-    def intermediates(self) -> list[str]:
-        return list(self._data.keys())
-
-    def senders_for(self, intermediate: str) -> list[str]:
-        return list(self._data.get(intermediate, {}).keys())
-
-    def all(self) -> dict[str, dict[str, list[timedelta]]]:
-        return self._data
-
-    def aggregate(
-            self,
-            aggregator: Callable[[list[timedelta]], timedelta] | None = None
-    ) -> dict[tuple[str, str], timedelta]:
-        """
-        Aggregate dwell times using a provided aggregator.
-
-        Returns a flat dictionary: {(intermediate, sender): aggregated_value}
-
-        If no aggregator is given, returns the flattened list:
-            {(intermediate, sender): list of durations}
-        """
-        result = {}
-        for intermediate, senders in self._data.items():
-            for sender, durations in senders.items():
-                if durations:
-                    key = (intermediate, sender)
-                    if aggregator:
-                        result[key] = aggregator(durations)
-                    else:
-                        result[key] = durations
-        return result
-
-    def __repr__(self):
-        return f"DwellTimeMap({dict(self._data)})"
-
-
-def get_dwell_times(graph: TransactionGraph) -> DwellTimeMap:
-    # Initialize custom data structure to store dwell times
-    dwell_times = DwellTimeMap()
-
-    # Iterate over all nodes in the graph, treating each as a potential sender
-    for sender in graph.nodes():
-        # Look at all direct connections from this sender
-        for intermediate, incoming_transactions in graph[sender].items():
-            # Skip self-loops
-            if sender == intermediate:
+        for market, timestamps in market_timeseries.items():
+            if len(timestamps) < 2:
+                graph.nodes[v][market] = np.nan
                 continue
+            intervals = np.diff(timestamps)
+            mean_interval = np.mean(intervals)
+            std_interval = np.std(intervals)
+            if (std_interval + mean_interval) == 0:
+                graph.nodes[v][market] = np.nan
+                continue
+            graph.nodes[v][market] = (std_interval - mean_interval) / (std_interval + mean_interval)
 
-            # Sort the timestamps of incoming transactions to the intermediate node
-            incoming_transactions = sorted(incoming_transactions.timestamps())
 
-            # Pair each incoming transaction with the next one to form time windows
-            incoming_transaction_pairs = zip(incoming_transactions, incoming_transactions[1:] + [None])
+def get_records(graph: TransactionGraph) -> tuple[tuple[str, str, float, float, int]]:
+    edges = tuple(
+        (u, v, k.timestamp, data["price_eth"], data["token_id"])
+        for u, v, k, data in graph.edges(keys=True, data=True)
+    )
+    edges = sorted(edges, key=lambda x: x[2])
+    return edges
 
-            for incoming_timestamp, next_incoming_time in incoming_transaction_pairs:
-                # Examine all outgoing transactions from the intermediate node
-                for recipient, outgoing_transactions in graph[intermediate].items():
-                    # Skip self-loops again
-                    if intermediate == recipient:
-                        continue
 
-                    # Sort the timestamps of outgoing transactions from intermediate to recipient
-                    outgoing_timestamps = sorted(outgoing_transactions.timestamps())
+def get_token_ids(graph: TransactionGraph) -> list[int]:
+    token_ids = set()
+    for _, _, _, data in graph.edges(keys=True, data=True):
+        token_ids.add(data["token_id"])
+    return list(token_ids)
 
-                    # Remove outgoing timestamps that are before the incoming timestamp (strictly)
-                    outgoing_timestamps = get_sequence_after(
-                        outgoing_timestamps, limit=incoming_timestamp, include_limit=False
-                    )
 
-                    # If there is a subsequent incoming transaction, trim away timestamps after it (inclusive)
-                    if next_incoming_time is not None:
-                        outgoing_timestamps = get_sequence_before(
-                            outgoing_timestamps, limit=next_incoming_time, include_limit=True
-                        )
-
-                    # For valid outgoing timestamps, calculate dwell time and add to result set
-                    for outgoing_timestamp in outgoing_timestamps:
-                        dwell_time = outgoing_timestamp - incoming_timestamp
-                        dwell_times.add(intermediate, sender, dwell_time)
-
-    return dwell_times
+def get_token_series(graph: TransactionGraph) -> dict[int, pd.Series]:
+    edges = get_records(graph)
+    token_prices = defaultdict(list)
+    for u, v, timestamp, price_eth, token_id in edges:
+        token_prices[token_id].append((timestamp, price_eth))
+    return {
+        token_id: pd.Series(dict(token_prices[token_id]))
+        for token_id in token_prices
+    }
 
 
 def get_average_price_delta(graph: TransactionGraph) -> float:
-    item_prices = defaultdict(list)
-    transactions = sorted(
-        (key.timestamp, data["token_id"], data["price_usd"])
-        for *_, key, data in graph.edges(keys=True, data=True)
-    )
-    for _, token_id, price_usd in transactions:
-        item_prices[token_id].append(price_usd)
-    item_deltas = list(prices[-1] - prices[0] for prices in item_prices.values() if len(prices) > 1)
-    if not item_deltas:
+    token_prices = get_token_series(graph)
+    token_deltas = [
+        series.values[-1] - series.values[0]
+        for series in token_prices.values()
+        if len(series) > 1
+    ]
+    if not token_deltas:
         return np.nan
-    return float(sum(item_deltas) / len(item_prices))
+    return float(np.mean(token_deltas))
 
 
-def get_average_minimum_dwell_time(graph: TransactionGraph) -> float:
+def get_average_kendall_tau(graph: TransactionGraph) -> float:
+    token_prices = get_token_series(graph)
+    taus = [
+        kendalltau(series.index, series.values)
+        for series in token_prices.values()
+        if len(series) > 1
+    ]
+    return float(np.nanmean(taus)) if taus else np.nan
+
+
+def get_transaction_frequency(graph: TransactionGraph) -> float:
+    token_prices = get_token_series(graph)
+    freqs = [
+        len(series) / (series.index[-1] - series.index[0])
+        for series in token_prices.values()
+        if len(series) > 1
+    ]
+    return float(np.mean(freqs)) if freqs else np.nan
+
+
+def get_maximum_holding_duration(graph: TransactionGraph) -> float:
+    token_prices = get_token_series(graph)
+    max_holds = [
+        np.max(np.diff(series.index))
+        for series in token_prices.values()
+        if len(series) > 1
+    ]
+    return float(np.max(max_holds)) if max_holds else np.nan
+
+
+def get_edge_repetition_rate(graph: TransactionGraph) -> float:
     """
-    Computes the average minimum dwell time in the transaction graph.
+    Computes the edge repetition rate in the transaction graph.
+    The rate is defined as the number of unique edges divided by the total number of edges.
     """
-    dwell_times = get_dwell_times(graph=graph)
-    min_dwell_times = list(dwell_times.aggregate(aggregator=min).values())
-    return np.mean(min_dwell_times) if min_dwell_times else np.nan
-
-
-def get_burstiness(
-        graph: TransactionGraph,
-        aggregator: Callable[[list[timedelta]], timedelta] = min
-) -> float:
-    """
-    Computes the burstiness of dwell times using:
-        (σ - μ) / (σ + μ)
-
-    Burstiness ∈ (-1, 1), where:
-        -1 = completely regular
-         0 = Poisson-like
-         1 = highly bursty
-    """
-    dwell_times = get_dwell_times(graph)
-
-    durations = list(dwell_times.aggregate(aggregator=aggregator).values())
-
-    if not durations:
+    if graph.number_of_edges() == 0:
         return np.nan
+    unique_edges = len(set((u, v) for u, v, _ in graph.edges(keys=True)))
+    return unique_edges / graph.number_of_edges()
 
-    sigma = np.std(durations)
-    mu = np.mean(durations)
 
-    if sigma == mu:
+def compute_rscr(path: list[str]) -> float:
+    n = len(path)
+    i = 0
+    compressed = []
+
+    while i < n:
+        found = False
+        # Try all possible subpath lengths from longest to 2
+        for k in range(n - i - 1, 1, -1):
+            sub = path[i:i + k]
+            rest = path[i + k:]
+            for j in range(len(rest) - k + 1):
+                if rest[j:j + k] == sub:
+                    compressed.append(tuple(sub))  # collapse subpath
+                    i += k
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            compressed.append(path[i])
+            i += 1
+
+    return 1 - len(compressed) / len(path) if path else 0.0
+
+
+def get_average_repeated_subpath_compression_ratio(graph: TransactionGraph) -> float:
+    records = get_records(graph)
+
+    # Group transactions by token_id
+    token_paths = defaultdict(list)
+    for sender, recipient, timestamp, price_eth, token_id in records:
+        token_paths[token_id].append((sender, recipient))
+
+    rscr_values = []
+    for token_id, transactions in token_paths.items():
+        # Flatten to a path of addresses: sender -> recipient -> recipient -> ...
+        path = []
+        if transactions:
+            path.append(transactions[0][0])  # start with first sender
+            for _, recipient in transactions:
+                path.append(recipient)
+        if len(path) >= 2:
+            rscr = compute_rscr(path)
+            rscr_values.append(rscr)
+
+    if not rscr_values:
         return 0.0
 
-    return float((sigma - mu) / (sigma + mu))
+    return sum(rscr_values) / len(rscr_values)
 
 
 def get_times(graph: TransactionGraph):
@@ -267,8 +283,10 @@ def get_times(graph: TransactionGraph):
         times.add(key.timestamp)
     return times
 
+
 def get_root(graph: TransactionGraph):
     return next(iter(u for u, *_ in sorted(graph.edges(keys=True), key=lambda e: e[2].timestamp)))
+
 
 def get_path_bundle(graph: TransactionGraph):
     # Step 1: Identify the root based on earliest timestamp
@@ -287,8 +305,10 @@ def get_path_bundle(graph: TransactionGraph):
         vertex = successor
     return path_bundle
 
+
 import heapq
 from typing import List
+
 
 def get_cardinality(graph) -> int:
     """
@@ -305,8 +325,8 @@ def get_cardinality(graph) -> int:
 
     for i in range(k):
         current = []
-        Ti = sorted(path_bundle[i])           # Current layer timestamps
-        prev_layer = sorted(layers[-1])       # Previous layer: (timestamp, count)
+        Ti = sorted(path_bundle[i])  # Current layer timestamps
+        prev_layer = sorted(layers[-1])  # Previous layer: (timestamp, count)
 
         for t in Ti:
             count = sum(n for t_prev, n in prev_layer if t_prev < t)
@@ -320,6 +340,7 @@ def get_cardinality(graph) -> int:
 from intervaltree import Interval, IntervalTree
 from tqdm import tqdm
 
+
 def compute_component_df(cycle_df: AnalysisDataFrame):
     edge_list = []
     n = len(cycle_df)
@@ -329,26 +350,46 @@ def compute_component_df(cycle_df: AnalysisDataFrame):
     tree = IntervalTree()
     for idx in tqdm(range(n), desc="Building interval tree"):
         begin, end = cycle_df.at[idx, "begin"], cycle_df.at[idx, "end"]
-        tree.add(Interval(begin - omega, end + omega, idx))
+        tree[(begin - omega).timestamp(): (end + omega).timestamp() + 1] = idx
 
     pbar = tqdm(total=n, desc="Building meta graph", unit_scale=True)
 
-    for i in range(n):
-        begin_i, end_i = cycle_df.at[i, "begin"], cycle_df.at[i, "end"]
-        vertices_i = set(cycle_df.at[i, "vertices"])
+    sorted_df = cycle_df.sort_values(by=["begin", "end"], ascending=[True, False])
+    grouped_by_begin = sorted_df.groupby("begin")
 
-        overlapping_intervals = tree[begin_i:end_i]
+    for begin_i, begin_group in grouped_by_begin:
+        max_end = begin_group["end"].iloc[0]
 
-        for interval in overlapping_intervals:
-            j = interval.data
-            if j <= i:
-                continue
+        current_intervals = sorted(
+            tree[begin_i.timestamp(): max_end.timestamp() + 1],
+            key=lambda iv: (iv.begin, -iv.end)
+        )
+        slice_index = len(current_intervals)
 
-            vertices_j = set(cycle_df.at[j, "vertices"])
-            if not vertices_i.isdisjoint(vertices_j):
-                edge_list.append((i, j))
+        for end_i, group in begin_group.groupby("end"):
+            new_slice_index = bisect_right([iv.begin for iv in current_intervals], end_i.timestamp())
+            if new_slice_index < slice_index:
+                slice_index = new_slice_index
+                current_intervals = current_intervals[: new_slice_index]
+            overlap_indices = {iv.data for iv in current_intervals}
 
-        pbar.update(1)
+            for i in group.index:
+                vertices_i = set(cycle_df.at[i, "vertices"])
+                for j in overlap_indices:
+                    vertices_j = set(cycle_df.at[j, "vertices"])
+                    if j > i and not vertices_i.isdisjoint(vertices_j):
+                        # assert (
+                        #     Interval(
+                        #         (cycle_df.at[i, "begin"] - omega).timestamp(),
+                        #         (cycle_df.at[i, "end"] + omega).timestamp() + 1
+                        #     )
+                        #     .overlaps(Interval(
+                        #         (cycle_df.at[j, "begin"] - omega).timestamp(),
+                        #         (cycle_df.at[j, "end"] + omega).timestamp() + 1
+                        #     ))
+                        # )
+                        edge_list.append((i, j))
+            pbar.update(1)
     pbar.close()
 
     # Build and analyze the meta graph
@@ -356,12 +397,17 @@ def compute_component_df(cycle_df: AnalysisDataFrame):
     meta_graph.add_edges_from(edge_list)
 
     components = list(nx.connected_components(meta_graph))
-    print(f"Found {len(components)} connected components in the meta graph.")
 
     # Assign 'component', 'min_begin', and 'max_end' attributes
-    for i, component in enumerate(nx.connected_components(meta_graph)):
+    connected_components = list(nx.connected_components(meta_graph))
+    for i, component in enumerate(connected_components):
         for cycle_index in component:
             cycle_df.loc[cycle_index, "component"] = i
+
+    # Assign unique component IDs to rows that are still NaN
+    start_id = len(connected_components)
+    nan_mask = cycle_df["component"].isna()
+    cycle_df.loc[nan_mask, "component"] = range(start_id, start_id + sum(nan_mask))
 
     # Group by 'component' and compute the desired statistics
     component_df = cycle_df.reset_index().groupby("component").agg(
@@ -417,4 +463,3 @@ def get_component_df(cycle_df, omega=None):
         component_df = AnalysisDataFrame(compute_component_df(cycle_df), omega=cycle_df.omega, name="Components")
         component_df.to_serializable().to_csv(cache_path, sep=";", index=False)
     return component_df
-

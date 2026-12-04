@@ -1,0 +1,10 @@
+PARSING
+count,parse_time,summary_size,pre_cleanup_memory,delete_count,post_cleanup_memory,cleanup_time
+10000,0.414358,351982,0,82,0.006677
+2020000,13.3541,6050400,0,400,0.1576533030000,234.916,8292881,0,881,0.088098940000,353.294,10786805,1415,805,0.463093
+ROOTS
+#roots:501458,time:578.817
+finished reading 7.8125e-06
+error: stoi: no conversion
+sion
+ion

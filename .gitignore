@@ -5,3 +5,37 @@ __pycache__
 .venv
 input/pickles
 input/node_ids.txt
+
+# nested thesis repo (markzmbl/master-paper)
+paper/
+paper.zip
+
+# Python envs / tool caches
+venv/
+venv3.10/
+.venv*/
+.ipynb_checkpoints/
+.mypy_cache/
+.pytest_cache/
+pypy3.11-*/
+
+# large generated data / caches
+*.pkl
+*.pickle
+cache/
+2scent/cache/
+input/pickles/
+*.lock
+
+# generated outputs (>50 MB or regenerable plot dumps)
+merged.csv
+meebits_analysis.html
+bump_charts/
+notebooks/old/06_adjacency_analysis/plots/
+
+# LaTeX build output
+out/
+*.aux
+*.synctex.gz
+*.fdb_latexmk
+*.fls
