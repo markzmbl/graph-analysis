@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
@@ -82,11 +83,12 @@ def main():
             t = int(row["timestamp"])
             temp_file.write(f"{u},{v},{t}\n")
 
+    omegas = [o for o in OMEGAS if o < np.timedelta64(1, 'h')]
     run = 0
     while True:
-        pbar = tqdm(OMEGAS)
+        pbar = tqdm(omegas)
         for omega in pbar:
-            pbar.set_description(f"{omega}")
+            pbar.set_description(f"{omega=} {run=}")
             window = str(int(pd.to_timedelta(omega).total_seconds()))
             log_file = _2scent_dir / f"{omega}_{run}.log"
             output_csv = _2scent_dir / f"{omega}_{run}.csv"
@@ -98,7 +100,7 @@ def main():
 
                 process = subprocess.Popen(
                     [
-                        "2scent/ethereum2.csv/CycleDetection",
+                        "2scent/CycleDetection/CycleDetection",
                         "-i", graph_path,
                         "-o", str(output_csv),
                         "-w", window,
@@ -132,9 +134,7 @@ def main():
                             progress_bar=True,
                     ):
                         pass
-            break
         run += 1
-        break
 
 
 if __name__ == "__main__":

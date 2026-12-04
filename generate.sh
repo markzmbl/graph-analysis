@@ -8,7 +8,7 @@ source ~/.bashrc
 conda activate py313
 
 # Benchmark configuration
-OMEGA_VALUES=(10 25 50)
+OMEGA_VALUES=(25 50 100 20 30 40 60 70 80 90)
 BUFFER=10
 GC_MAX="200GB"
 LOG_INTERVAL=60
